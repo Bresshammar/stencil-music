@@ -1,0 +1,10 @@
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.map
+/target/
+synth/FluidR3_GM.sf2
