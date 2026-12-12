@@ -355,6 +355,12 @@ fn load_dll(g: &mut Inner) -> bool {
     one!(write, c"fluid_synth_write_s16");
 
     if g.synth.is_null() {
+        if !g.settings.is_null() {
+            if let Some(del) = g.fns.del_settings {
+                unsafe { del(g.settings) };
+            }
+            g.settings = std::ptr::null_mut();
+        }
         g.settings = unsafe { new_settings.unwrap()() };
         if g.settings.is_null() {
             g.error = "Could not create the SoundFont synthesizer.".to_string();
@@ -549,6 +555,9 @@ fn ensure_audio(g: &mut Inner) -> bool {
         }
         Err(_) => {
             g.active = false;
+            if g.wave != 0 {
+                unsafe { waveOutReset(g.wave as _) };
+            }
             g.error = "Could not start SoundFont audio.".to_string();
             false
         }
@@ -575,15 +584,7 @@ pub(crate) fn start() -> bool {
 pub(crate) fn deactivate() {
     let mut g = lock();
     g.active = false;
-    if g.synth.is_null() {
-        return;
-    }
-    if let Some(off) = g.fns.sounds_off {
-        let synth = g.synth;
-        for ch in 0..16 {
-            unsafe { off(synth, ch) };
-        }
-    }
+    silence_all(&mut g);
 }
 
 pub(crate) fn is_ready() -> bool {
@@ -837,6 +838,7 @@ pub(crate) fn shutdown() {
         }
         g.settings = std::ptr::null_mut();
     }
+    g.fns = Fns::default();
     if !g.dll.is_null() {
         unsafe { FreeLibrary(g.dll) };
         g.dll = std::ptr::null_mut();

@@ -9,13 +9,12 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND};
 use windows_sys::Win32::Media::Audio::{
     midiOutClose, midiOutGetDevCapsW, midiOutGetNumDevs, midiOutLongMsg, midiOutOpen, midiOutPrepareHeader,
     midiOutReset, midiOutShortMsg, midiOutUnprepareHeader, CALLBACK_NULL, MHDR_DONE, MHDR_PREPARED, MIDIHDR,
@@ -242,15 +241,10 @@ impl Player {
             stop_locked(&mut g);
         }
         wake(rt);
+        // Join before the timer and wake handles are closed.
         let thread = rt.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(thread) = thread {
-            let handle = thread.as_raw_handle() as HANDLE;
-            let waited = unsafe { WaitForSingleObject(handle, 5000) };
-            if waited == WAIT_OBJECT_0 {
-                let _ = thread.join();
-            } else {
-                drop(thread);
-            }
+            let _ = thread.join();
         }
         let (wake_h, timer_h, period) = {
             let mut g = lock(rt);
@@ -402,8 +396,9 @@ impl Player {
                 Done::Same
             } else {
                 stop_locked(&mut g);
-                close_device(&mut g);
-                if index == 0 {
+                if !close_device(&mut g) {
+                    Done::Err("Could not close the MIDI output.".to_string())
+                } else if index == 0 {
                     if synth::start() {
                         g.device_index = 0;
                         Done::Ok
@@ -889,18 +884,23 @@ fn wait_long_done(g: &State) {
     }
 }
 
-fn finish_sysex(g: &mut State) {
+fn finish_sysex(g: &mut State) -> bool {
     let prepared = hdr_flags(g) & MHDR_PREPARED != 0;
     if g.out == 0 || !prepared {
         if g.sx.is_some() && !prepared {
             g.sx = None;
+            g.hdr = unsafe { std::mem::zeroed() };
         }
-        return;
+        return !prepared || g.out != 0;
     }
     wait_long_done(g);
-    unsafe { midiOutUnprepareHeader(g.out as HMIDIOUT, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+    let rc = unsafe { midiOutUnprepareHeader(g.out as HMIDIOUT, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+    if rc != MMSYSERR_NOERROR {
+        return false;
+    }
     g.hdr = unsafe { std::mem::zeroed() };
     g.sx = None;
+    true
 }
 
 fn send_sysex(g: &mut State, data: &[u8]) {
@@ -911,7 +911,9 @@ fn send_sysex(g: &mut State, data: &[u8]) {
     if g.out == 0 || data.is_empty() {
         return;
     }
-    finish_sysex(g);
+    if !finish_sysex(g) {
+        return;
+    }
     let mut boxed = data.to_vec().into_boxed_slice();
     g.hdr = unsafe { std::mem::zeroed() };
     g.hdr.lpData = boxed.as_mut_ptr();
@@ -937,9 +939,11 @@ fn send_sysex(g: &mut State, data: &[u8]) {
         unsafe { Sleep(1) };
     }
     if failed {
-        unsafe { midiOutUnprepareHeader(g.out as HMIDIOUT, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
-        g.sx = None;
-        g.hdr = unsafe { std::mem::zeroed() };
+        let rc = unsafe { midiOutUnprepareHeader(g.out as HMIDIOUT, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+        if rc == MMSYSERR_NOERROR {
+            g.sx = None;
+            g.hdr = unsafe { std::mem::zeroed() };
+        }
     } else {
         // Short messages sent while this buffer is still queued return
         // MIDIERR_NOTREADY and would be dropped after a few retries.
@@ -969,10 +973,16 @@ fn send_tracked_offs(g: &mut State, clear_vel: bool) {
     }
 }
 
+/// Velocity to restrike on resume. A note released by all-notes-off while the
+/// pedal is down stays in `vel` until the pedal lifts, and must not sound again.
+fn resume_velocity(g: &State, ch: usize, note: usize) -> u8 {
+    if g.pending_off[ch][note] { 0 } else { g.vel[ch][note] }
+}
+
 fn restore_notes(g: &mut State) {
     for ch in 0..16u32 {
         for n in 0..128u32 {
-            let vel = g.vel[ch as usize][n as usize];
+            let vel = resume_velocity(g, ch as usize, n as usize);
             if vel == 0 {
                 continue;
             }
@@ -1019,13 +1029,20 @@ fn dispatch(g: &mut State, status: u8, data1: u8, data2: u8, sysex: Option<&[u8]
     if cmd < 0x80 || cmd > 0xE0 {
         return;
     }
-    let msg = if cmd == 0xC0 || cmd == 0xD0 {
-        status as u32 | ((data1 as u32) << 8)
+    let d1 = data1 & 0x7F;
+    let d2 = data2 & 0x7F;
+    send_short(g, short_message(status, d1, d2));
+    note_gate(g, status, d1, d2);
+}
+
+fn short_message(status: u8, data1: u8, data2: u8) -> u32 {
+    let d1 = (data1 & 0x7F) as u32;
+    let d2 = (data2 & 0x7F) as u32;
+    if status & 0xF0 == 0xC0 || status & 0xF0 == 0xD0 {
+        status as u32 | (d1 << 8)
     } else {
-        status as u32 | ((data1 as u32) << 8) | ((data2 as u32) << 16)
-    };
-    send_short(g, msg);
-    note_gate(g, status, data1, data2);
+        status as u32 | (d1 << 8) | (d2 << 16)
+    }
 }
 
 fn note_gate(g: &mut State, status: u8, data1: u8, data2: u8) {
@@ -1076,9 +1093,9 @@ fn release_pending(g: &mut State, ch: usize) {
     }
 }
 
-fn close_device(g: &mut State) {
+fn close_device(g: &mut State) -> bool {
     if g.out == 0 {
-        return;
+        return true;
     }
     let out = g.out as HMIDIOUT;
     unsafe { midiOutReset(out) };
@@ -1089,33 +1106,49 @@ fn close_device(g: &mut State) {
             }
             unsafe { Sleep(1) };
         }
-        unsafe { midiOutUnprepareHeader(out, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+        let rc = unsafe { midiOutUnprepareHeader(out, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+        if rc != MMSYSERR_NOERROR {
+            for _ in 0..50 {
+                if hdr_flags(g) & MHDR_DONE != 0 {
+                    break;
+                }
+                unsafe { Sleep(1) };
+            }
+            let _ = unsafe { midiOutUnprepareHeader(out, &mut g.hdr, std::mem::size_of::<MIDIHDR>() as u32) };
+        }
+    }
+    // Close fails while a header is still prepared. Leave the buffer in place
+    // so the driver does not write into freed memory.
+    if unsafe { midiOutClose(out) } != MMSYSERR_NOERROR {
+        return false;
     }
     g.hdr = unsafe { std::mem::zeroed() };
     g.sx = None;
-    unsafe { midiOutClose(out) };
     g.out = 0;
+    true
 }
 
 fn open_device(g: &mut State) -> Result<(), String> {
     if ensure_device(g) {
         Ok(())
+    } else if g.out != 0 {
+        Err("Could not close the MIDI output.".to_string())
     } else if g.device_index == 0 {
         let err = synth::error();
         if err.is_empty() {
-            Err("Could not open the Windows MIDI synthesizer.".to_string())
+            Err("Could not open the SoundFont.".to_string())
         } else {
             Err(err)
         }
     } else {
-        Err("Could not open the Windows MIDI synthesizer.".to_string())
+        Err("Could not open that MIDI output.".to_string())
     }
 }
 
 fn ensure_device(g: &mut State) -> bool {
     if g.device_index == 0 {
-        if g.out != 0 {
-            close_device(g);
+        if g.out != 0 && !close_device(g) {
+            return false;
         }
         return synth::start();
     }
@@ -1302,6 +1335,24 @@ mod tests {
             timer: 0,
             timer_period: false,
         }
+    }
+
+    #[test]
+    fn resume_skips_notes_released_while_the_pedal_is_down() {
+        let mut g = blank_state();
+        super::note_gate(&mut g, 0xB0, 64, 127);
+        super::note_gate(&mut g, 0x90, 60, 90);
+        super::note_gate(&mut g, 0xB0, 123, 0);
+        super::note_gate(&mut g, 0x90, 62, 70);
+        assert_eq!(super::resume_velocity(&g, 0, 60), 0);
+        assert_eq!(super::resume_velocity(&g, 0, 62), 70);
+    }
+
+    #[test]
+    fn short_message_keeps_data_bytes_in_seven_bits() {
+        assert_eq!(super::short_message(0x90, 60, 100), 0x90 | (60 << 8) | (100 << 16));
+        assert_eq!(super::short_message(0x90, 0x80 | 60, 0xFF), 0x90 | (60 << 8) | (0x7F << 16));
+        assert_eq!(super::short_message(0xC0, 0x80 | 4, 99), 0xC0 | (4 << 8));
     }
 
     #[test]

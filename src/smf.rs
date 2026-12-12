@@ -1,7 +1,8 @@
 //! Standard MIDI File format 0 and 1: parse, timing, save, and the score.
 //!
 //! A VLQ byte in the range 0xF8-0xFE is a delta, not a real-time message.
-//! Real-time bytes are consumed only after a delta is complete. SMPTE division
+//! Real-time bytes are consumed only after a delta is complete. A status byte
+//! where a channel data byte belongs starts the next event. SMPTE division
 //! −29 is 29.97 fps (30000/1001). The 2 ms note air is playback timing
 //! (`play_us`) and is not written back to a file.
 
@@ -15,7 +16,7 @@ const DATA_W: u32 = SCORE_W - LABEL_W;
 const MAX_SPANS: usize = 200_000;
 const MAX_PIANO_ROWS: i32 = 48;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Event {
     pub abs_tick: u32,
     pub abs_ms: u32,
@@ -47,10 +48,21 @@ impl Event {
         }
     }
 
+    /// Score and save ignore SysEx bytes. Copy the fields and leave the
+    /// buffer where it is instead of cloning it and throwing the copy away.
     pub(crate) fn light(&self) -> Self {
         Self {
+            abs_tick: self.abs_tick,
+            abs_ms: self.abs_ms,
+            abs_us: self.abs_us,
+            play_us: self.play_us,
+            tempo_us: self.tempo_us,
+            seq: self.seq,
             sysex: None,
-            ..self.clone()
+            track: self.track,
+            status: self.status,
+            data1: self.data1,
+            data2: self.data2,
         }
     }
 }
@@ -220,16 +232,28 @@ fn read_vlq(data: &[u8], i: &mut usize) -> Option<u32> {
     None
 }
 
-fn pull_data(data: &[u8], i: &mut usize) -> Option<u8> {
+enum Pull {
+    Byte(u8),
+    /// A status byte is sitting at `i`. It was not consumed.
+    Status,
+    End,
+}
+
+/// The next channel data byte. Real-time bytes are skipped. A status byte is
+/// left in place so the caller can start that event instead of storing it as data.
+fn pull_data(data: &[u8], i: &mut usize) -> Pull {
     while *i < data.len() && (0xF8..=0xFE).contains(&data[*i]) {
         *i += 1;
     }
     if *i >= data.len() {
-        return None;
+        return Pull::End;
     }
     let b = data[*i];
+    if b >= 0x80 {
+        return Pull::Status;
+    }
     *i += 1;
-    Some(b)
+    Pull::Byte(b)
 }
 
 fn next_event_cap(cap: usize) -> Result<usize, &'static str> {
@@ -287,21 +311,27 @@ fn parse_track(data: &[u8], song: &mut Song, track_no: u16) -> Result<(), &'stat
     let mut sx: Vec<u8> = Vec::new();
     let mut sx_tick = 0u32;
     let mut err: Option<&'static str> = None;
+    // Set when a data byte turned out to be the next status. That event is
+    // parsed with a zero delta instead of being stored as data.
+    let mut held = false;
 
     while err.is_none() && i < end {
-        let Some(delta) = read_vlq(data, &mut i) else {
-            err = Some(track_invalid());
-            break;
-        };
-        if delta > u32::MAX - abs_tick {
-            err = Some(track_invalid());
-            break;
+        if !held {
+            let Some(delta) = read_vlq(data, &mut i) else {
+                err = Some(track_invalid());
+                break;
+            };
+            if delta > u32::MAX - abs_tick {
+                err = Some(track_invalid());
+                break;
+            }
+            abs_tick += delta;
+            if i >= end {
+                err = Some(track_invalid());
+                break;
+            }
         }
-        abs_tick += delta;
-        if i >= end {
-            err = Some(track_invalid());
-            break;
-        }
+        held = false;
         let b = data[i];
         if (0xF8..=0xFE).contains(&b) {
             i += 1;
@@ -378,7 +408,14 @@ fn parse_track(data: &[u8], song: &mut Song, track_no: u16) -> Result<(), &'stat
             // Stamp the packet that is kept. A finished message uses the packet
             // that carried F7, and an unfinished one uses the last packet.
             sx_tick = abs_tick;
-            for k in 0..len as usize {
+            let packet = len as usize;
+            if packet > 0 {
+                let room = 0x100000usize.saturating_sub(sx.len());
+                if room > 0 {
+                    sx.reserve(packet.min(room));
+                }
+            }
+            for k in 0..packet {
                 let d = data[i + k];
                 if (0xF8..=0xFE).contains(&d) {
                     continue;
@@ -435,16 +472,29 @@ fn parse_track(data: &[u8], song: &mut Song, track_no: u16) -> Result<(), &'stat
                     break;
                 }
             };
-            let Some(d1) = pull_data(data, &mut i) else {
-                err = Some(track_invalid());
-                break;
-            };
-            let d2 = if need == 2 {
-                let Some(d) = pull_data(data, &mut i) else {
+            let d1 = match pull_data(data, &mut i) {
+                Pull::Byte(b) => b,
+                Pull::Status => {
+                    held = true;
+                    continue;
+                }
+                Pull::End => {
                     err = Some(track_invalid());
                     break;
-                };
-                d
+                }
+            };
+            let d2 = if need == 2 {
+                match pull_data(data, &mut i) {
+                    Pull::Byte(b) => b,
+                    Pull::Status => {
+                        held = true;
+                        continue;
+                    }
+                    Pull::End => {
+                        err = Some(track_invalid());
+                        break;
+                    }
+                }
             } else {
                 0
             };
@@ -488,19 +538,6 @@ fn is_note_off(e: &Event) -> bool {
     cmd == 0x80 || (cmd == 0x90 && e.data2 == 0)
 }
 
-fn same_track_on_precedes(song: &Song, begin: usize, index: usize) -> bool {
-    let off = &song.events[index];
-    for e in &song.events[begin..index] {
-        if e.track != off.track || !is_note_on(e) {
-            continue;
-        }
-        if e.status & 0x0F == off.status & 0x0F && e.data1 == off.data1 {
-            return true;
-        }
-    }
-    false
-}
-
 fn apply_note_gate(active: &mut [[u8; 128]; 16], e: &Event) {
     if !is_note_on(e) && !is_note_off(e) {
         return;
@@ -514,13 +551,31 @@ fn apply_note_gate(active: &mut [[u8; 128]; 16], e: &Event) {
     }
 }
 
+fn same_track_bit(seen: &[(u16, [u128; 16])], track: u16, ch: usize, note: u8) -> bool {
+    let bit = 1u128 << note;
+    seen.iter().any(|(tr, bits)| *tr == track && bits[ch] & bit != 0)
+}
+
+fn mark_same_track(seen: &mut Vec<(u16, [u128; 16])>, track: u16, ch: usize, note: u8) {
+    let bit = 1u128 << note;
+    if let Some((_, bits)) = seen.iter_mut().find(|(tr, _)| *tr == track) {
+        bits[ch] |= bit;
+    } else {
+        let mut bits = [0u128; 16];
+        bits[ch] |= bit;
+        seen.push((track, bits));
+    }
+}
+
 fn order_same_tick_gates(song: &mut Song) {
     if song.events.len() < 2 {
         return;
     }
     let n = song.events.len();
     let mut active = [[0u8; 128]; 16];
-    let mut is_move = vec![false; n];
+    let mut seen: Vec<(u16, [u128; 16])> = Vec::new();
+    let mut is_move: Vec<u8> = Vec::new();
+    let mut scratch: Vec<Event> = Vec::new();
     let mut i = 0usize;
     while i < n {
         let mut j = i + 1;
@@ -531,34 +586,44 @@ fn order_same_tick_gates(song: &mut Song) {
         while c < j && song.events[c].status == 0xFF {
             c += 1;
         }
-        let mut release = active;
-        for k in c..j {
-            is_move[k] = false;
-            let e = &song.events[k];
-            if !is_note_off(e) {
-                continue;
+        let glen = j - c;
+        // A tick with no release has nothing to move. Copying the note map
+        // there only repeats the previous tick's state.
+        if (c..j).any(|k| is_note_off(&song.events[k])) {
+            is_move.clear();
+            is_move.resize(glen, 0);
+            seen.clear();
+            let mut release = active;
+            let mut moves = 0usize;
+            for k in c..j {
+                let e = &song.events[k];
+                if is_note_off(e) {
+                    let ch = (e.status & 0x0F) as usize;
+                    if release[ch][e.data1 as usize] != 0 && !same_track_bit(&seen, e.track, ch, e.data1) {
+                        is_move[k - c] = 1;
+                        release[ch][e.data1 as usize] = 0;
+                        moves += 1;
+                    }
+                } else if is_note_on(e) {
+                    mark_same_track(&mut seen, e.track, (e.status & 0x0F) as usize, e.data1);
+                }
             }
-            let ch = (e.status & 0x0F) as usize;
-            let note = e.data1 as usize;
-            if release[ch][note] != 0 && !same_track_on_precedes(song, c, k) {
-                is_move[k] = true;
-                release[ch][note] = 0;
-            }
-        }
-        let mut ordered: Vec<Event> = Vec::with_capacity(j - c);
-        for k in c..j {
-            if is_move[k] {
-                ordered.push(std::mem::replace(&mut song.events[k], Event::new(0, 0, 0, 0, 0, 0)));
-            }
-        }
-        for k in c..j {
-            if !is_move[k] {
-                ordered.push(std::mem::replace(&mut song.events[k], Event::new(0, 0, 0, 0, 0, 0)));
-            }
-        }
-        if ordered.len() == j - c {
-            for (off, ev) in ordered.into_iter().enumerate() {
-                song.events[c + off] = ev;
+            // Rewrite a tick only when a release has to move.
+            if moves > 0 {
+                scratch.clear();
+                for k in c..j {
+                    if is_move[k - c] != 0 {
+                        scratch.push(std::mem::replace(&mut song.events[k], Event::new(0, 0, 0, 0, 0, 0)));
+                    }
+                }
+                for k in c..j {
+                    if is_move[k - c] == 0 {
+                        scratch.push(std::mem::replace(&mut song.events[k], Event::new(0, 0, 0, 0, 0, 0)));
+                    }
+                }
+                for (off, ev) in scratch.drain(..).enumerate() {
+                    song.events[c + off] = ev;
+                }
             }
         }
         for k in c..j {
@@ -597,8 +662,29 @@ fn assign_times(song: &mut Song, division: u16) {
 }
 
 fn separate_short_notes(song: &mut Song) {
+    // Note-on times only move forward, so one backward pass records the next
+    // attack on each key.
+    let len = song.events.len();
+    let mut upcoming = [[u64::MAX; 128]; 16];
+    let mut next_on = vec![u64::MAX; len];
+    for i in (0..len).rev() {
+        let status = song.events[i].status;
+        let data1 = song.events[i].data1;
+        let data2 = song.events[i].data2;
+        if status < 0x80 || data1 >= 128 {
+            continue;
+        }
+        let cmd = status & 0xF0;
+        let c = (status & 0x0F) as usize;
+        let n = data1 as usize;
+        if cmd == 0x90 && data2 > 0 {
+            upcoming[c][n] = song.events[i].play_us;
+        } else if cmd == 0x80 || (cmd == 0x90 && data2 == 0) {
+            next_on[i] = upcoming[c][n];
+        }
+    }
     let mut on_us = [[u64::MAX; 128]; 16];
-    for i in 0..song.events.len() {
+    for i in 0..len {
         let status = song.events[i].status;
         let data1 = song.events[i].data1;
         let data2 = song.events[i].data2;
@@ -613,22 +699,13 @@ fn separate_short_notes(song: &mut Song) {
             on_us[c][n] = play_us;
         } else if cmd == 0x80 || (cmd == 0x90 && data2 == 0) {
             let start = on_us[c][n];
-            if start != u64::MAX && play_us >= start && play_us < start + NOTE_AIR_US {
-                let target = start + NOTE_AIR_US;
-                let mut next_on = u64::MAX;
-                for nx in &song.events[i + 1..] {
-                    if nx.status & 0xF0 == 0x90 && nx.data2 > 0 && nx.status & 0x0F == status & 0x0F && nx.data1 == data1 {
-                        next_on = nx.play_us;
-                        break;
-                    }
-                    if nx.play_us > target {
-                        break;
-                    }
-                }
-                song.events[i].play_us = if next_on == u64::MAX || next_on > target {
-                    target
-                } else if next_on > start && next_on > play_us {
-                    next_on - 1
+            let limit = start.saturating_add(NOTE_AIR_US);
+            if start != u64::MAX && play_us >= start && play_us < limit {
+                let next = next_on[i];
+                song.events[i].play_us = if next == u64::MAX || next > limit {
+                    limit
+                } else if next > start && next > play_us {
+                    next - 1
                 } else {
                     play_us
                 };
@@ -869,11 +946,15 @@ fn text_str(s: &mut Screen, r: u32, mut c: u32, str_bytes: &str, fg: u32, bg: u3
 }
 
 fn text_wide(s: &mut Screen, r: u32, mut c: u32, units: &[u16], fg: u32, bg: u32) {
-    for &u in units {
-        if u == 0 || c >= s.width {
+    for unit in char::decode_utf16(units.iter().copied()) {
+        if c >= s.width {
             break;
         }
-        let ch = char::from_u32(u as u32).unwrap_or(' ');
+        let ch = match unit {
+            Ok('\0') => break,
+            Ok(ch) => ch,
+            Err(_) => ' ',
+        };
         put(s, r, c, ch, fg, bg);
         c += 1;
     }
@@ -1347,6 +1428,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_where_data_belongs_starts_the_next_event() {
+        // The note-on is missing its velocity. 0x80 is the next status, not a
+        // data byte. The note-off still has to parse.
+        let bytes = smf(480, &[&[0x00, 0x90, 0x3C, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00]]);
+        let song = parse_smf(&bytes).unwrap();
+        let notes: Vec<_> = song
+            .events
+            .iter()
+            .filter(|e| e.status >= 0x80)
+            .map(|e| (e.status, e.data1, e.data2))
+            .collect();
+        assert_eq!(notes, vec![(0x80, 0x3C, 0x00)]);
+    }
+
+    #[test]
     fn vlq_f8_is_a_delta_of_15360() {
         // 0xF8 0x00 is VLQ 15360, then a note-on. Skipping F8 first would desync.
         let bytes = smf(480, &[&[0xF8, 0x00, 0x90, 0x3C, 0x40, 0x00, 0xFF, 0x2F, 0x00]]);
@@ -1369,6 +1465,18 @@ mod tests {
         assert_eq!(notes[0].data2, 0x40);
         assert_eq!(notes[1].data2, 0);
         assert_eq!(notes[1].abs_tick, 0);
+    }
+
+    #[test]
+    fn note_air_leaves_a_held_note_alone() {
+        let bytes = smf(
+            480,
+            &[&[0x00, 0x90, 0x3C, 0x40, 0x83, 0x60, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00]],
+        );
+        let song = parse_smf(&bytes).unwrap();
+        let off = song.events.iter().find(|e| e.status == 0x80).unwrap();
+        assert_eq!(off.abs_us, 500_000);
+        assert_eq!(off.play_us, 500_000);
     }
 
     #[test]
@@ -1484,6 +1592,16 @@ mod tests {
         let again = parse_smf(&save_bytes(&song, 480, 100)).unwrap();
         assert_eq!(again.time_num, 3);
         assert_eq!(again.time_den_pow, 2);
+    }
+
+    #[test]
+    fn score_title_decodes_a_surrogate_pair() {
+        let bytes = smf(480, &[&[0x00, 0x90, 0x3C, 0x40, 0x00, 0xFF, 0x2F, 0x00]]);
+        let mut song = parse_smf(&bytes).unwrap();
+        song.name = vec![0xD83C, 0xDFB5];
+        let screen = build_score(&song).unwrap();
+        let title: String = screen.cells.iter().map(|cell| cell.ch).collect();
+        assert!(title.contains('\u{1F3B5}'));
     }
 
     #[test]

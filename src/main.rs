@@ -220,9 +220,7 @@ fn main() {
     UI.with(|ui| ui.borrow_mut().inst = inst);
 
     let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-    let face = wide_nul("Lucida Console");
-    let n = face.len().min(lf.lfFaceName.len());
-    lf.lfFaceName[..n].copy_from_slice(&face[..n]);
+    copy_face(&mut lf, "Lucida Console");
     lf.lfHeight = -16;
     lf.lfWeight = FW_NORMAL as i32;
     lf.lfCharSet = DEFAULT_CHARSET;
@@ -603,9 +601,9 @@ unsafe fn main_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize
         WM_DROPFILES => {
             let drop = wp as HDROP;
             let n = DragQueryFileW(drop, 0, std::ptr::null_mut(), 0);
-            if n == 0 || n > DIALOG_CHARS as u32 {
+            if n == 0 || n == u32::MAX || n > DIALOG_CHARS as u32 {
                 DragFinish(drop);
-                if n > DIALOG_CHARS as u32 {
+                if n > DIALOG_CHARS as u32 && n != u32::MAX {
                     message_box(hwnd as isize, "That file path is too long.", MB_ICONINFORMATION);
                 }
                 return 0;
@@ -661,7 +659,7 @@ unsafe fn score_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isiz
             let _paint = EndPaintGuard { hwnd, ps: &ps };
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            paint_score(hdc, rc);
+            paint_score(hdc, rc, ps.rcPaint);
             0
         }
         WM_ERASEBKGND => 1,
@@ -681,42 +679,60 @@ unsafe fn score_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isiz
     }
 }
 
-fn paint_score(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rc: RECT) {
+struct GlyphRun {
+    row: u32,
+    col: u32,
+    fg: u32,
+    bg: u32,
+    start: usize,
+    len: u32,
+}
+
+fn paint_score(hdc: windows_sys::Win32::Graphics::Gdi::HDC, client: RECT, dirty: RECT) {
     let empty = UI.with(|ui| ui.borrow().screen.is_none());
     if empty {
-        paint_empty_score(hdc, rc);
+        paint_empty_score(hdc, client);
         return;
     }
-    let (hwnd, x0, y0) = UI.with(|ui| {
+    let left = dirty.left.max(client.left);
+    let top = dirty.top.max(client.top);
+    let right = dirty.right.min(client.right);
+    let bottom = dirty.bottom.min(client.bottom);
+    if right <= left || bottom <= top {
+        return;
+    }
+    let clip = RECT { left, top, right, bottom };
+    let (x0, y0) = UI.with(|ui| {
         let ui = ui.borrow();
         let hwnd = ui.score_hwnd as HWND;
         let x0 = if hwnd.is_null() { 0 } else { unsafe { GetScrollPos(hwnd, SB_HORZ) } };
         let y0 = if hwnd.is_null() { 0 } else { unsafe { GetScrollPos(hwnd, SB_VERT) } };
-        (hwnd, x0, y0)
+        (x0, y0)
     });
-    let _ = hwnd;
     let black = unsafe { CreateSolidBrush(rgb(0, 0, 0)) };
     unsafe {
-        FillRect(hdc, &rc, black);
+        FillRect(hdc, &clip, black);
         DeleteObject(black as _);
     }
     let draw = UI.with(|ui| {
         let ui = ui.borrow();
         let Some(screen) = ui.screen.as_ref() else { return None };
-        if ui.font == 0 {
+        if ui.font == 0 || ui.cell_w <= 0 || ui.cell_h <= 0 {
             return None;
         }
-        let row0 = (y0 / ui.cell_h).max(0) as u32;
-        let mut row1 = ((y0 + rc.bottom) / ui.cell_h + 1).max(0) as u32;
-        let col0 = (x0 / ui.cell_w).max(0) as u32;
-        let mut col1 = ((x0 + rc.right) / ui.cell_w + 1).max(0) as u32;
+        let row0 = ((y0 + top) / ui.cell_h).max(0) as u32;
+        let mut row1 = ((y0 + bottom) / ui.cell_h + 1).max(0) as u32;
+        let col0 = ((x0 + left) / ui.cell_w).max(0) as u32;
+        let mut col1 = ((x0 + right) / ui.cell_w + 1).max(0) as u32;
         if row1 > screen.height {
             row1 = screen.height;
         }
         if col1 > screen.width {
             col1 = screen.width;
         }
-        let mut cells = Vec::new();
+        let mut glyphs = Vec::new();
+        let mut runs = Vec::new();
+        let mut run: Option<GlyphRun> = None;
         for row in row0..row1 {
             for col in col0..col1 {
                 let Some(i) = (row as usize)
@@ -726,34 +742,74 @@ fn paint_score(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rc: RECT) {
                     continue;
                 };
                 let Some(cell) = screen.cells.get(i) else { continue };
-                cells.push((row, col, cell.ch, cell.fg, cell.bg));
+                let mut ch = cell.ch;
+                if (ch as u32) < 32 {
+                    ch = ' ';
+                }
+                let mut unit = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut unit);
+                let glyph = if encoded.len() == 1 { encoded[0] } else { b'?' as u16 };
+                let extend = run.as_ref().is_some_and(|run| {
+                    run.len < 80
+                        && run.row == row
+                        && run.col + run.len == col
+                        && run.fg == cell.fg
+                        && run.bg == cell.bg
+                });
+                if !extend {
+                    if let Some(done) = run.take() {
+                        runs.push(done);
+                    }
+                    run = Some(GlyphRun {
+                        row,
+                        col,
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        start: glyphs.len(),
+                        len: 0,
+                    });
+                }
+                glyphs.push(glyph);
+                if let Some(run) = run.as_mut() {
+                    run.len += 1;
+                }
+            }
+            if let Some(done) = run.take() {
+                runs.push(done);
             }
         }
-        Some((ui.font, ui.cell_w, ui.cell_h, cells))
+        Some((ui.font, ui.cell_w, ui.cell_h, glyphs, runs))
     });
-    let Some((font, cell_w, cell_h, cells)) = draw else { return };
+    let Some((font, cell_w, cell_h, glyphs, runs)) = draw else { return };
     let old = unsafe { SelectObject(hdc, font as _) };
     unsafe { SetBkMode(hdc, OPAQUE as i32) };
-    for (row, col, ch, fg, bg) in cells {
-        let mut ch = ch;
-        if (ch as u32) < 32 {
-            ch = ' ';
+    let dx = [cell_w; 80];
+    for run in runs {
+        let Some(text) = glyphs.get(run.start..run.start + run.len as usize) else { continue };
+        if text.is_empty() {
+            continue;
         }
-        let mut unit = [0u16; 2];
-        let encoded = ch.encode_utf16(&mut unit);
-        let glyph = if encoded.len() == 1 { encoded[0] } else { b'?' as u16 };
         let mut box_ = RECT {
-            left: col as i32 * cell_w - x0,
-            top: row as i32 * cell_h - y0,
+            left: run.col as i32 * cell_w - x0,
+            top: run.row as i32 * cell_h - y0,
             right: 0,
             bottom: 0,
         };
-        box_.right = box_.left + cell_w;
+        box_.right = box_.left + cell_w * text.len() as i32;
         box_.bottom = box_.top + cell_h;
         unsafe {
-            SetTextColor(hdc, fg);
-            SetBkColor(hdc, bg);
-            ExtTextOutW(hdc, box_.left, box_.top, ETO_OPAQUE | ETO_CLIPPED, &box_, &glyph, 1, std::ptr::null());
+            SetTextColor(hdc, run.fg);
+            SetBkColor(hdc, run.bg);
+            ExtTextOutW(
+                hdc,
+                box_.left,
+                box_.top,
+                ETO_OPAQUE | ETO_CLIPPED,
+                &box_,
+                text.as_ptr(),
+                text.len() as u32,
+                dx.as_ptr(),
+            );
         }
     }
     unsafe { SelectObject(hdc, old) };
@@ -890,11 +946,17 @@ fn button_label(id: u16, label: &str) -> String {
     }
 }
 
+fn copy_face(lf: &mut LOGFONTW, face: &str) {
+    let wide = wide_nul(face);
+    let room = lf.lfFaceName.len();
+    let n = wide.len().min(room.saturating_sub(1));
+    lf.lfFaceName[..n].copy_from_slice(&wide[..n]);
+    lf.lfFaceName[n] = 0;
+}
+
 fn make_ui_font(face: &str, height: i32, quality: u8) -> isize {
     let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-    let name = wide_nul(face);
-    let n = name.len().min(lf.lfFaceName.len());
-    lf.lfFaceName[..n].copy_from_slice(&name[..n]);
+    copy_face(&mut lf, face);
     lf.lfHeight = height;
     lf.lfWeight = FW_NORMAL as i32;
     lf.lfCharSet = DEFAULT_CHARSET;
@@ -1037,7 +1099,10 @@ fn theme_scrollbars(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    let dark = UI.with(|ui| ui.borrow().theme.dark && !ui.borrow().theme.high_contrast);
+    let dark = UI.with(|ui| {
+        let theme = ui.borrow().theme;
+        theme.dark && !theme.high_contrast
+    });
     let name = wide_nul(if dark { "DarkMode_Explorer" } else { "Explorer" });
     unsafe {
         let _ = SetWindowTheme(hwnd, name.as_ptr(), std::ptr::null());
@@ -1907,9 +1972,7 @@ mod tests {
     #[test]
     fn score_cells_match_the_console_font() {
         let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-        let face = wide_nul("Lucida Console");
-        let n = face.len().min(lf.lfFaceName.len());
-        lf.lfFaceName[..n].copy_from_slice(&face[..n]);
+        copy_face(&mut lf, "Lucida Console");
         lf.lfHeight = -16;
         lf.lfWeight = FW_NORMAL as i32;
         lf.lfCharSet = DEFAULT_CHARSET;

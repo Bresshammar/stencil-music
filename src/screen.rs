@@ -52,24 +52,20 @@ impl Screen {
 
     /// UTF-8 ANSI. Each color run is 24-bit SGR for the cell's 32-bit color.
     pub fn to_ansi(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            self.cells.len().saturating_mul(8).saturating_add(self.height as usize * 2 + 8),
+        );
         out.extend_from_slice(b"\x1b[0m");
         let mut fg = u32::MAX;
         let mut bg = u32::MAX;
         for row in 0..self.height {
             for col in 0..self.width {
-                let cell = self.cells[row as usize * self.width as usize + col as usize];
+                let Some(cell) = self.cells.get(row as usize * self.width as usize + col as usize).copied() else {
+                    out.push(b' ');
+                    continue;
+                };
                 if cell.fg != fg || cell.bg != bg {
-                    let seq = format!(
-                        "\x1b[38;2;{};{};{}m\x1b[48;2;{};{};{}m",
-                        cell.fg & 0xFF,
-                        (cell.fg >> 8) & 0xFF,
-                        (cell.fg >> 16) & 0xFF,
-                        cell.bg & 0xFF,
-                        (cell.bg >> 8) & 0xFF,
-                        (cell.bg >> 16) & 0xFF
-                    );
-                    out.extend_from_slice(seq.as_bytes());
+                    push_sgr(&mut out, cell.fg, cell.bg);
                     fg = cell.fg;
                     bg = cell.bg;
                 }
@@ -82,6 +78,37 @@ impl Screen {
             }
             out.extend_from_slice(b"\r\n");
         }
+        out.extend_from_slice(b"\x1b[0m");
         out
     }
+}
+
+fn push_dec(out: &mut Vec<u8>, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+fn push_sgr(out: &mut Vec<u8>, fg: u32, bg: u32) {
+    out.extend_from_slice(b"\x1b[38;2;");
+    push_dec(out, fg & 0xFF);
+    out.push(b';');
+    push_dec(out, (fg >> 8) & 0xFF);
+    out.push(b';');
+    push_dec(out, (fg >> 16) & 0xFF);
+    out.extend_from_slice(b"m\x1b[48;2;");
+    push_dec(out, bg & 0xFF);
+    out.push(b';');
+    push_dec(out, (bg >> 8) & 0xFF);
+    out.push(b';');
+    push_dec(out, (bg >> 16) & 0xFF);
+    out.push(b'm');
 }
